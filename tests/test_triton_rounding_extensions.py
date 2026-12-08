@@ -11,6 +11,7 @@ from triton.compiler import ASTSource
 import sr_states.rounding as rounding_module
 from sr_states import register_rounding
 from sr_states.rounding import get_triton_rounding
+from sr_states.triton._keys import RNG_WORD_ARGS
 from sr_states.triton.adamw import _fused_adamw_kernel, _multi_adamw_kernel
 from sr_states.triton.cast import _cast_kernel
 from sr_states.triton.rounding import nearest as triton_nearest
@@ -41,6 +42,39 @@ def custom_rounding(monkeypatch):
     )
 
 
+STATE_TYPES = {
+    torch.float32: "fp32",
+    torch.bfloat16: "bf16",
+    torch.float16: "fp16",
+    torch.float8_e4m3fn: "fp8e4nv",
+    torch.float8_e5m2: "fp8e5",
+}
+
+
+def compile_for_sm90(kernel, constants, state_types):
+    signature = {}
+    for name in kernel.arg_names:
+        if name in constants:
+            continue
+        if name in {"meta_ptr", "pointers_ptr", "chunks_ptr"}:
+            signature[name] = "*i32" if name == "chunks_ptr" else "*i64"
+        elif name.endswith(("_ptr", "_witness")):
+            signature[name] = "*" + state_types.get(name.replace("_witness", "_ptr"), "fp32")
+        elif name in {"n_elements", *RNG_WORD_ARGS}:
+            signature[name] = "i32"
+        elif name in {"seed", "logical_offset"}:
+            signature[name] = "u32"
+        else:
+            signature[name] = "fp32"
+    compiled = triton.compile(
+        ASTSource(kernel, signature, constants),
+        target=GPUTarget("cuda", 90, 32),
+        options={"num_warps": 4},
+    )
+    assert compiled.asm["ptx"]
+    assert compiled.asm["cubin"]
+
+
 @pytest.mark.parametrize("kind", ["cast", "sgdm", "adamw", "multi_sgdm", "multi_adamw"])
 @pytest.mark.parametrize(
     "dtype,mode",
@@ -67,38 +101,13 @@ def test_rounding_callback_compiles_without_gpu(kind, dtype, mode, custom_roundi
         "multi_adamw": _multi_adamw_kernel,
     }
     kernel = kernels[kind]
-    state_type = {
-        torch.float32: "fp32",
-        torch.bfloat16: "bf16",
-        torch.float16: "fp16",
-        torch.float8_e4m3fn: "fp8e4nv",
-        torch.float8_e5m2: "fp8e5",
-    }[dtype]
-    states = {"output_ptr", "momentum_ptr", "exp_avg_ptr", "exp_avg_sq_ptr"}
-    signature = {}
     constants = {"BLOCK_SIZE": 256}
     if kind.startswith("multi"):
         constants["CHUNK_TILES"] = 1
     for name in ("ROUND_M", "ROUND_V") if kind.endswith("adamw") else ("ROUND",):
         constants[name] = get_triton_rounding(dtype, mode)
-    for name in kernel.arg_names:
-        if name in constants:
-            continue
-        if name in {"meta_ptr", "pointers_ptr", "chunks_ptr"}:
-            signature[name] = "*i32" if name == "chunks_ptr" else "*i64"
-        elif name.endswith(("_ptr", "_witness")):
-            role = name.replace("_witness", "_ptr")
-            signature[name] = "*" + (state_type if role in states else "fp32")
-        elif name in {"n_elements", "seed_lo", "seed_hi", "step_lo", "step_hi"}:
-            signature[name] = "i32"
-        elif name in {"seed", "logical_offset"}:
-            signature[name] = "u32"
-        else:
-            signature[name] = "fp32"
-    source = ASTSource(kernel, signature, constants)
-    compiled = triton.compile(source, target=GPUTarget("cuda", 90, 32), options={"num_warps": 4})
-    assert compiled.asm["ptx"]
-    assert compiled.asm["cubin"]
+    states = ("output_ptr", "momentum_ptr", "exp_avg_ptr", "exp_avg_sq_ptr")
+    compile_for_sm90(kernel, constants, dict.fromkeys(states, STATE_TYPES[dtype]))
 
 
 @pytest.mark.cuda
@@ -136,56 +145,10 @@ def test_mixed_fp8_adamw_compiles_without_gpu(mode, chunk_tiles):
     }
     if chunk_tiles is not None:
         constants["CHUNK_TILES"] = chunk_tiles
-    signature = {}
-    for name in kernel.arg_names:
-        if name in constants:
-            continue
-        if name in {"meta_ptr", "pointers_ptr", "chunks_ptr"}:
-            signature[name] = "*i32" if name == "chunks_ptr" else "*i64"
-        elif name.endswith(("_ptr", "_witness")):
-            signature[name] = {"exp_avg_ptr": "*fp8e4nv", "exp_avg_sq_ptr": "*fp8e5"}.get(
-                name.replace("_witness", "_ptr"), "*fp32"
-            )
-        elif name in {"n_elements", "seed_lo", "seed_hi", "step_lo", "step_hi"}:
-            signature[name] = "i32"
-        elif name in {"seed", "logical_offset"}:
-            signature[name] = "u32"
-        else:
-            signature[name] = "fp32"
-    result = triton.compile(
-        ASTSource(kernel, signature, constants),
-        target=GPUTarget("cuda", 90, 32),
-        options={"num_warps": 4},
-    )
-    assert result.asm["ptx"]
-    assert result.asm["cubin"]
+    compile_for_sm90(kernel, constants, {"exp_avg_ptr": "fp8e4nv", "exp_avg_sq_ptr": "fp8e5"})
 
 
-@triton.jit(do_not_specialize=["seed_lo", "seed_hi", "step_lo", "step_hi"])
-def _pointer_loop_spike(
-    pointers, witness, sizes, seed_lo, seed_hi, step_lo, step_hi, BLOCK: tl.constexpr
-):
-    ptr = tl.load(pointers).to(witness.dtype)
-    numel = tl.load(sizes)
-    value = seed_lo.to(tl.uint32) ^ seed_hi.to(tl.uint32)
-    value ^= step_lo.to(tl.uint32) ^ step_hi.to(tl.uint32)
-    for start in range(0, numel, BLOCK):
-        indices = start + tl.arange(0, BLOCK)
-        tl.store(ptr + indices, value, indices < numel)
-
-
-def test_pointer_loop_spike_compiles_without_gpu():
-    kernel = _pointer_loop_spike
-    assert all(p.do_not_specialize for p in kernel.params if p.name.startswith(("seed", "step")))
-    signature = {
-        "pointers": "*i64",
-        "witness": "*fp32",
-        "sizes": "*i64",
-        **dict.fromkeys(("seed_lo", "seed_hi", "step_lo", "step_hi"), "i32"),
-    }
-    result = triton.compile(
-        ASTSource(kernel, signature, {"BLOCK": 128}),
-        target=GPUTarget("cuda", 90, 32),
-        options={"num_warps": 4},
-    )
-    assert result.asm["ptx"] and result.asm["cubin"]
+@pytest.mark.parametrize("kernel", [_multi_adamw_kernel, _multi_sgdm_kernel])
+def test_multi_tensor_rng_words_are_not_specialized(kernel):
+    params = {p.name: p for p in kernel.params}
+    assert all(params[name].do_not_specialize for name in RNG_WORD_ARGS)

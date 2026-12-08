@@ -23,7 +23,7 @@ if triton is not None:
                 is_pure=True,
                 pack=1,
             )
-            return packed.to(tl.uint8).to(dtype, bitcast=True)
+            return packed.to(tl.uint8).to(tl.float8e4nv, bitcast=True)
         elif dtype == tl.float8e5:
             packed = tl.inline_asm_elementwise(
                 "cvt.rn.satfinite.e5m2x2.f32 $0, $1, $1;",
@@ -33,7 +33,7 @@ if triton is not None:
                 is_pure=True,
                 pack=1,
             )
-            return packed.to(tl.uint8).to(dtype, bitcast=True)
+            return packed.to(tl.uint8).to(tl.float8e5, bitcast=True)
         else:
             return value.to(dtype, fp_downcast_rounding="rtne")
 
