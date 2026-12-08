@@ -40,6 +40,22 @@ def _table(values, dtype, device):
     return torch.tensor(values, dtype=dtype, device="cpu").to(device, non_blocking=True)
 
 
+def _layout_tables(layout_rows, chunk_size, device):
+    meta, counts = [], []
+    total_chunks = 0
+    for numel, param_index, offset in layout_rows:
+        meta.append((numel, total_chunks, param_index, offset))
+        count = (numel + chunk_size - 1) // chunk_size
+        counts.append(count)
+        total_chunks += count
+    chunks = torch.repeat_interleave(
+        torch.arange(len(meta), dtype=torch.int32, device=device),
+        _table(counts, torch.int64, device),
+        output_size=total_chunks,
+    )
+    return _table(meta, torch.int64, device), chunks
+
+
 @dataclass(frozen=True)
 class _Tables:
     meta: torch.Tensor
@@ -114,13 +130,7 @@ class GroupTableCache:
                 if old is not None and stream == old.stream and layout == old.layout:
                     meta, chunks = old.tables.meta, old.tables.chunks
                 else:
-                    meta_rows, chunk_rows = [], []
-                    chunk_size = CHUNK_TILES * block_size
-                    for tensor_id, (numel, param_index, offset) in enumerate(layout[1]):
-                        meta_rows.append((numel, len(chunk_rows), param_index, offset))
-                        chunk_rows.extend([tensor_id] * ((numel + chunk_size - 1) // chunk_size))
-                    meta = _table(meta_rows, torch.int64, device)
-                    chunks = _table(chunk_rows, torch.int32, device)
+                    meta, chunks = _layout_tables(layout[1], CHUNK_TILES * block_size, device)
                 ptr_table = (
                     old.tables.pointers
                     if old is not None and stream == old.stream and pointers == old.addresses

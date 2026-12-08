@@ -4,6 +4,7 @@
 
 - Optimizers validate group hyperparameters and rounding rules before advancing
   the RNG or updating the first parameter.
+- Triton builds the chunk-to-tensor index on the target device.
 
 - Triton optimizer classes dispatch one fused update per group bucket. AdamW
   separates parameters with different bias correction steps. Overlapping
