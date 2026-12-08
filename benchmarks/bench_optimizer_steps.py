@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import itertools
 import json
 import math
@@ -19,8 +18,10 @@ import torch.nn.functional as F
 
 from benchmarks._utils import positive_int, write_rows
 from sr_states import AdamWReferenceRN, AdamWReferenceSR, SGDMReferenceRN, SGDMReferenceSR
+from sr_states._hash import state_key, update_key
 from sr_states.compiled import AdamWCompiledSR, SGDMCompiledSR
 from sr_states.formats import StateFormat
+from sr_states.rounding import cast
 from sr_states.triton import AdamWTriton, SGDMTriton, is_triton_available
 
 METHODS = ("native_nr", "triton_nr", "eager_sr", "compiled_sr", "triton_sr")
@@ -278,37 +279,85 @@ def build_case(problem, kind, method, *, seed=7, block_size=256, compile_backend
     return OptimizerCase(problem, optimizer, kind, method, tracker)
 
 
+def _fp32_copy(optimizer, cls):
+    (group,) = optimizer.param_groups
+    parameters = [torch.nn.Parameter(torch.empty_like(p)) for p in group["params"]]
+    options = {**group, "params": parameters, "state_format": StateFormat(torch.float32, "nearest")}
+    return cls([options], lr=group["lr"])
+
+
+@torch.no_grad()
+def _step_from(source, target):
+    group, target_group = source.param_groups[0], target.param_groups[0]
+    target_group["sr_step"] = group["sr_step"]
+    for p, q in zip(group["params"], target_group["params"]):
+        q.copy_(p)
+        q.grad = p.grad.clone()
+        target.state[q] = {
+            name: value.to(torch.float32, copy=True) if torch.is_tensor(value) else value
+            for name, value in source.state.get(p, {}).items()
+        }
+    target.step()
+    target.zero_grad(set_to_none=True)
+
+
 def validate_case(case, *, steps=3):
-    """Compare each step to eager FP32 math from the same current state and gradient."""
+    """Check FP32 updates against eager math and rounded states against the backend's FP32 update."""
     if case.timing_only:
         return
+    optimizer = case.optimizer
     reference_class = AdamWReferenceSR if case.kind == "adamw" else SGDMReferenceSR
-    for _ in range(steps):
-        case.problem.prepare_gradients()
-        expected_parameters = [
-            torch.nn.Parameter(p.detach().clone()) for p in case.problem.parameters
-        ]
-        for expected, actual in zip(expected_parameters, case.problem.parameters):
-            expected.grad = actual.grad.detach().clone()
-        reference = reference_class(expected_parameters, **optimizer_options(case.kind, 0))
-        reference.load_state_dict(copy.deepcopy(case.optimizer.state_dict()))
-        reference.step()
-        case.optimizer.step()
-        for actual, expected in zip(case.problem.parameters, expected_parameters):
-            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
-            assert actual.dtype == actual.grad.dtype == torch.float32
-            for name in case.state_names:
-                value = case.optimizer.state[actual][name]
-                ref = reference.state[expected][name]
-                assert value.dtype == ref.dtype
-                if value.dtype in FP8:
-                    torch.testing.assert_close(value.float(), ref.float(), rtol=0.125, atol=2**-9)
-                else:
-                    rtol = 1e-5 if value.dtype == torch.float32 else 8e-3
-                    torch.testing.assert_close(value, ref, rtol=rtol, atol=1e-6)
-            if case.kind == "adamw":
-                assert case.optimizer.state[actual]["step"] == reference.state[expected]["step"]
-        assert case.optimizer._rng_step() == reference._rng_step()
+    reference = _fp32_copy(optimizer, reference_class)
+    if isinstance(optimizer, (AdamWTriton, SGDMTriton)):
+        backend = _fp32_copy(optimizer, type(optimizer))
+    elif case.compilation is not None:
+        backend = _fp32_copy(optimizer, reference_class)
+        backend._update = optimizer._update
+    else:
+        backend = reference
+
+    (group,) = optimizer.param_groups
+    formats = optimizer._formats(group)
+    # Compiled validation traces the FP32 and low-precision updates for each shape.
+    with torch._dynamo.config.patch(cache_size_limit=64):
+        for _ in range(steps):
+            case.problem.prepare_gradients()
+            _step_from(optimizer, reference)
+            if backend is not reference:
+                _step_from(optimizer, backend)
+            optimizer.step()
+            rng_step = optimizer._rng_step()
+            assert rng_step == reference._rng_step() == backend._rng_step()
+            for index, (p, ref, fp32) in enumerate(
+                zip(
+                    group["params"],
+                    reference.param_groups[0]["params"],
+                    backend.param_groups[0]["params"],
+                )
+            ):
+                torch.testing.assert_close(p, ref, rtol=1e-5, atol=1e-6)
+                assert p.dtype == p.grad.dtype == torch.float32
+                key = update_key(group["sr_seed"], rng_step, index)
+                for i, (name, fmt) in enumerate(zip(case.state_names, formats)):
+                    proposal = backend.state[fp32][name]
+                    if backend is not reference:
+                        torch.testing.assert_close(
+                            proposal, reference.state[ref][name], rtol=1e-5, atol=1e-6
+                        )
+                    rounded = cast(
+                        proposal, dtype=fmt.dtype, rounding=fmt.rounding, seed=state_key(key, i)
+                    )
+                    stored = optimizer.state[p][name]
+                    assert stored.dtype == fmt.dtype
+                    assert torch.equal(stored.view(torch.uint8), rounded.view(torch.uint8)), (
+                        f"{name} differs from its rounded FP32 update"
+                    )
+                if case.kind == "adamw":
+                    assert (
+                        optimizer.state[p]["step"]
+                        == reference.state[ref]["step"]
+                        == backend.state[fp32]["step"]
+                    )
     case.restart()
 
 
