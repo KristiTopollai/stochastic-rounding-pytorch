@@ -134,14 +134,11 @@ class GroupTableCache:
         return launches
 
 
-def prepare_group(optimizer, group, formats, items, validate_device):
-    """Collect and validate the entire group before the first update launch."""
+def prepare_group(optimizer, group, formats, items, validate_device, block_size):
+    """Check tensor layouts and devices before launching the group."""
     buckets = bucket_items(items, optimizer._state_names, uses_step=optimizer._uses_step)
     if not buckets:
         return []
-    optimizer._validate_group(group)
-    for fmt in formats:
-        fmt.validate("triton")
     for device in {key[0] for key in buckets}:
         validate_device(device, *(fmt.dtype for fmt in formats))
 
@@ -153,4 +150,4 @@ def prepare_group(optimizer, group, formats, items, validate_device):
         caches = {k: v for k, v in caches.items() if k in live}
         caches[key] = GroupTableCache()
         optimizer._triton_tables = caches
-    return caches[key].prepare(buckets, group["block_size"])
+    return caches[key].prepare(buckets, block_size)

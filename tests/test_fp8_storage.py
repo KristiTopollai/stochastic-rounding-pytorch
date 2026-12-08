@@ -160,12 +160,15 @@ def test_each_state_dispatches_its_own_callback(monkeypatch, kind, cls):
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     fmt = MIXED if kind == "adamw" else StateFormat(torch.float8_e4m3fn)
     p = torch.nn.Parameter(torch.ones(17))
-    opt = cls([p], lr=0.01, state_format=fmt, seed=3)
+    opt = cls([p], lr=0.01, state_format=fmt, seed=3, block_size=128)
+    checkpoint = opt.state_dict()
+    del checkpoint["param_groups"][0]["block_size"]  # An eager checkpoint has no launch options.
+    opt.load_state_dict(checkpoint)
     p.grad = torch.ones_like(p)
     opt.step()
     opt.step()
     assert opt._rng_step() == 2
-    assert len(seen) == 2
+    assert [launch["BLOCK_SIZE"] for launch in seen] == [128, 128]
     if kind == "adamw":
         assert all(
             item["ROUND_M"] is callbacks[torch.float8_e4m3fn, "stochastic"]

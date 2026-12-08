@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Optimizers validate group hyperparameters and rounding rules before advancing
+  the RNG or updating the first parameter.
+
 - Triton optimizer classes dispatch one fused update per group bucket. AdamW
   separates parameters with different bias correction steps. Overlapping
   writable buffers within a group are rejected before any update launch.

@@ -67,7 +67,20 @@ class StateOptimizer(Optimizer):
         )
 
     def _validate_group(self, group):
-        """Subclass hook for hyperparameters, also run on add/load."""
+        """Validate optimizer-specific hyperparameters."""
+
+    def _check_group(self, group):
+        stored = group.get("state_format")
+        if not isinstance(stored, dict) or set(stored) != set(self._state_names):
+            raise ValueError(f"state_format keys must be exactly {self._state_names}")
+        formats = self._formats(group)
+        forced = self._forced_rounding
+        if forced is not None and any(fmt.rounding != forced for fmt in formats):
+            raise ValueError(f"{type(self).__name__} uses {forced} rounding for every state")
+        for fmt in formats:
+            fmt.validate(self._rounding_backend)
+        self._validate_group(group)
+        return formats
 
     def _normalize_group(self, group, inherited=None, *, checkpoint=False):
         group = dict(group)
@@ -106,14 +119,12 @@ class StateOptimizer(Optimizer):
                 else (StateFormat(torch.bfloat16),) * len(self._state_names)
             )
         formats = force_rounding(formats, self._forced_rounding)
-        for fmt in formats:
-            fmt.validate(self._rounding_backend)
         group.pop("state_dtype", None)
         group.pop("rounding", None)
         group.pop("sr_offset", None)
         group.setdefault("sr_step", 0)
         group["state_format"] = self._serialize(formats)
-        self._validate_group({**(inherited or {}), **group})
+        self._check_group({**(inherited or {}), **group})
         return group
 
     def add_param_group(self, param_group):
@@ -187,15 +198,15 @@ class StateOptimizer(Optimizer):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        formats = [self._check_group(group) for group in self.param_groups]
         # Reserve the step before updating parameters so a retry after partial failure advances it.
         rng_step = self._rng_step() + 1
         for group in self.param_groups:
             group["sr_step"] = rng_step
         first_index = 0
-        for group in self.param_groups:
-            formats = self._formats(group)
-            items = self._group_items(group, formats, first_index)
-            self._step_group(group, formats, items, rng_step)
+        for group, group_formats in zip(self.param_groups, formats):
+            items = self._group_items(group, group_formats, first_index)
+            self._step_group(group, group_formats, items, rng_step)
             first_index += len(group["params"])
         return loss
 
