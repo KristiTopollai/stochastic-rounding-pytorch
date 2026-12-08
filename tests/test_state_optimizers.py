@@ -3,9 +3,10 @@ import copy
 import pytest
 import torch
 
-from sr_states import AdamWReferenceSR, SGDMReferenceSR
+from sr_states import AdamWReferenceRN, AdamWReferenceSR, SGDMReferenceRN, SGDMReferenceSR
+from sr_states.compiled import AdamWCompiledSR, SGDMCompiledSR
 from sr_states.optim._state import StateOptimizer
-from sr_states.triton import AdamWTriton, SGDMTriton
+from sr_states.triton import AdamWTriton, SGDMTriton, is_triton_available
 
 OPTIMIZERS = [SGDMReferenceSR, AdamWReferenceSR, SGDMTriton, AdamWTriton]
 
@@ -125,3 +126,77 @@ def test_closure_and_sparse_gradient(optimizer_class, cpu_state_kernels):
 def test_adamw_rejects_invalid_options(kwargs):
     with pytest.raises(ValueError):
         AdamWTriton([torch.nn.Parameter(torch.ones(1))], **kwargs)
+
+
+def invalid_group_options(optimizer, group):
+    formats = group["state_format"]
+    name = optimizer._state_names[0]
+    edits = [
+        ("lr", float("nan")),
+        ("lr", -1.0),
+        ("state_format", {k: v for k, v in formats.items() if k != name}),
+        ("state_format", {**formats, "unknown": formats[name]}),
+    ]
+    for field, value in [("dtype", torch.int32), ("rounding", "unregistered")]:
+        edits.append(("state_format", {**formats, name: {**formats[name], field: value}}))
+    if optimizer._forced_rounding == "nearest":
+        edits.append(
+            ("state_format", {**formats, name: {**formats[name], "rounding": "stochastic"}})
+        )
+    if "betas" in group:
+        edits.extend([("eps", float("inf")), ("betas", (0.9, 1.0))])
+    else:
+        edits.append(("momentum", 1.0))
+    if "block_size" in group:
+        edits.append(("block_size", 100))
+    return edits
+
+
+TRITON_GPU = pytest.mark.skipif(not is_triton_available(), reason="requires CUDA and Triton")
+
+
+@pytest.mark.parametrize(
+    "cls,device",
+    [
+        (cls, "cpu")
+        for cls in (*OPTIMIZERS, AdamWReferenceRN, SGDMReferenceRN, AdamWCompiledSR, SGDMCompiledSR)
+    ]
+    + [pytest.param(cls, "cuda", marks=TRITON_GPU) for cls in (AdamWTriton, SGDMTriton)],
+)
+def test_step_rejects_invalid_second_group(cls, device, monkeypatch, request):
+    if device == "cpu" and cls in (AdamWTriton, SGDMTriton):
+        request.getfixturevalue("cpu_state_kernels")
+    options = (
+        {"compile_kwargs": {"backend": "eager"}} if cls in (AdamWCompiledSR, SGDMCompiledSR) else {}
+    )
+    p, q = (torch.nn.Parameter(torch.ones(4, device=device)) for _ in range(2))
+    optimizer = cls([{"params": [p]}, {"params": [q]}], lr=0.1, **options)
+    p.grad, q.grad = torch.ones_like(p), torch.ones_like(q)
+    optimizer.step()
+
+    def state_bytes():
+        return [
+            tensor.detach().view(torch.uint8).clone()
+            for param in (p, q)
+            for tensor in (
+                param,
+                *(optimizer.state[param][name] for name in optimizer._state_names),
+            )
+        ]
+
+    before = state_bytes()
+    second = optimizer.param_groups[1]
+    for key, value in invalid_group_options(optimizer, second):
+        with monkeypatch.context() as patch:
+            patch.setitem(second, key, value)
+            with pytest.raises(ValueError):
+                optimizer.step()
+        assert all(torch.equal(a, b) for a, b in zip(before, state_bytes()))
+        assert [g["sr_step"] for g in optimizer.param_groups] == [1, 1]
+        if optimizer._uses_step:
+            assert [optimizer.state[param]["step"] for param in (p, q)] == [1, 1]
+
+    optimizer.step()
+    assert [g["sr_step"] for g in optimizer.param_groups] == [2, 2]
+    if optimizer._uses_step:
+        assert [optimizer.state[param]["step"] for param in (p, q)] == [2, 2]

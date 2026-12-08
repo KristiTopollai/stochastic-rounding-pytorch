@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Optimizers validate group hyperparameters and rounding rules before advancing
+  the RNG or updating the first parameter.
+- Triton builds the chunk-to-tensor index on the target device.
+- The Triton extra requires 3.1 or later. FP8 nearest rounding now compiles on 3.1.
+- The optimizer-step benchmark checks stored bytes against the rounded FP32
+  update from the same backend.
+
 - Triton optimizer classes dispatch one fused update per group bucket. AdamW
   separates parameters with different bias correction steps. Overlapping
   writable buffers within a group are rejected before any update launch.

@@ -7,18 +7,25 @@ on:
 jobs:
   triton-compile:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.10"
+            torch: torch==2.5.0
+            triton: triton==3.1.0
+          - python: "3.12"
+            torch: torch
+            triton: triton
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
           cache: pip
-      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - run: pip install -e '.[dev,triton]'
-      # Compile all formats/rules and mixed E4M3/E5M2 AdamW; no GPU driver needed.
+      - run: pip install '${{ matrix.torch }}' --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install '${{ matrix.triton }}' -e '.[dev,triton]'
       - run: pytest tests/test_triton_rounding_extensions.py
-      - run: pip install 'triton==3.0.0'
-      - run: pytest tests/test_triton_rounding_extensions.py -k pointer_loop_spike
   cpu:
     runs-on: ubuntu-latest
     strategy:

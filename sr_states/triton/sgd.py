@@ -216,7 +216,8 @@ class SGDMTriton(SGDMReferenceSR):
         if not items:
             return
         require_triton()
-        launches = prepare_group(self, group, formats, items, validate_update_device)
+        block_size = group.get("block_size", self._initial_block_size)
+        launches = prepare_group(self, group, formats, items, validate_update_device, block_size)
         fmt = formats[0]
         rounding = get_triton_rounding(fmt.dtype, fmt.rounding)
         words = (*split_words(group["sr_seed"]), *split_words(rng_step))
@@ -231,7 +232,7 @@ class SGDMTriton(SGDMReferenceSR):
                     group["momentum"],
                     *words,
                     ROUND=rounding,
-                    BLOCK_SIZE=group["block_size"],
+                    BLOCK_SIZE=block_size,
                     CHUNK_TILES=CHUNK_TILES,
                     num_warps=4,
                 )

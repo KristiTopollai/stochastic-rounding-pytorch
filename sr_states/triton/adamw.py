@@ -291,7 +291,8 @@ class AdamWTriton(AdamWReferenceSR):
         if not items:
             return
         require_triton()
-        launches = prepare_group(self, group, formats, items, validate_update_device)
+        block_size = group.get("block_size", self._initial_block_size)
+        launches = prepare_group(self, group, formats, items, validate_update_device, block_size)
         beta1, beta2 = group["betas"]
         lr, eps, weight_decay = group["lr"], group["eps"], group["weight_decay"]
         scalars = {
@@ -311,7 +312,7 @@ class AdamWTriton(AdamWReferenceSR):
                     *words,
                     ROUND_M=round_m,
                     ROUND_V=round_v,
-                    BLOCK_SIZE=group["block_size"],
+                    BLOCK_SIZE=block_size,
                     CHUNK_TILES=CHUNK_TILES,
                     num_warps=4,
                 )

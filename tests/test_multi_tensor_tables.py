@@ -87,6 +87,29 @@ def test_chunk_boundaries_and_layout_cache(monkeypatch):
     assert changed_offset.pointers is changed.pointers
 
 
+@pytest.mark.parametrize(
+    "numels",
+    [(1,), (512,), (513,), (3, 1, 7, 1), (256, 257, 255, 1, 1024, 4096, 2), tuple(range(1, 300))],
+)
+@pytest.mark.parametrize("chunk_tiles", [1, 2])
+def test_vectorized_tables_match_per_chunk_listing(numels, chunk_tiles, monkeypatch):
+    monkeypatch.setattr("sr_states.triton._multi_tensor.CHUNK_TILES", chunk_tiles)
+    items = [item(n, 3 * i + 1, offset=(2**32 - 1 - i)) for i, n in enumerate(numels)]
+    items.insert(1, item(0, 2))  # Empty tensors get no row and no chunk.
+    with torch.device("meta"):  # Table allocation must respect the bucket device.
+        ((_, _, rows, tables),) = GroupTableCache().prepare(
+            bucket_items(items, MOMENT, uses_step=False), 256
+        )
+    chunk_size = 256 * chunk_tiles
+    meta, chunks = [], []
+    for tensor_id, row in enumerate(rows):
+        meta.append([row.numel, len(chunks), row.param_index, row.offset])
+        chunks.extend(tensor_id for _ in range(0, row.numel, chunk_size))
+    assert tables.meta.dtype == torch.int64 and tables.chunks.dtype == torch.int32
+    assert tables.meta.tolist() == meta
+    assert tables.chunks.tolist() == chunks
+
+
 def test_pointer_table_refresh_after_gradient_parameter_or_checkpoint_replacement():
     p = torch.nn.Parameter(torch.ones(17))
     opt = AdamWTriton([p])

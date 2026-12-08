@@ -64,6 +64,7 @@ def test_full_optimizer_path_advances_and_restarts(kind, method):
     assert next(iter(case.optimizer.param_groups[0]["state_format"].values()))["rounding"] == (
         "nearest" if method == "native_nr" else "stochastic"
     )
+    case.optimizer.param_groups[0]["lr"] = 0.027
     bench.validate_case(case)
     assert not case.optimizer.state
     for p, initial in zip(case.problem.parameters, case.problem.initial):
@@ -112,6 +113,22 @@ def test_compiled_optimizer_multistep_checkpoint_and_skipped_gradient(kind):
     assert case.optimizer._rng_step() == reference._rng_step()
     if kind == "adamw":
         assert [case.optimizer.state[p]["step"] for p in case.problem.parameters] == [12, 6, 12]
+
+
+@pytest.mark.parametrize("kind,name", [("adamw", "exp_avg_sq"), ("sgdm", "momentum_buffer")])
+@pytest.mark.parametrize("method", ["native_nr", "eager_sr", "compiled_sr"])
+def test_validation_rejects_one_flipped_state_bit(kind, name, method, monkeypatch):
+    case = bench.build_case(problem("quadratic"), kind, method, compile_backend="eager")
+    step = case.optimizer.step
+
+    def corrupted_step():
+        step()
+        # One BF16 unit in the last place is within the old 8e-3 tolerance.
+        case.optimizer.state[case.problem.parameters[1]][name].view(torch.int16)[3] ^= 1
+
+    monkeypatch.setattr(case.optimizer, "step", corrupted_step)
+    with pytest.raises(AssertionError, match=f"{name} differs"):
+        bench.validate_case(case)
 
 
 def fake_cuda(monkeypatch, calls):
